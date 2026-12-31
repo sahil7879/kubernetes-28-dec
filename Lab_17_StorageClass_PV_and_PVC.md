@@ -2,7 +2,7 @@
 
 **Level:** Beginner to intermediate (CKA)  
 **Environment:** Self-managed Kubernetes v1.35 kubeadm cluster, Ubuntu 24.04, containerd, Calico, AWS EC2, us-east-1  
-**Prerequisites:** Labs 04-09 (cluster, Pods, Deployments, Services, ConfigMaps and Secrets).  
+**Prerequisites:** Labs 04–14 (cluster, Pods, Deployments, Services, ConfigMaps and Secrets; Kustomize for the optional upstream CSI driver).  
 **Objective:** Understand storage persistence, static and dynamic provisioning, binding, access modes, reclaim policies, local storage and AWS remote storage.
 
 | Node | EC2 type | RAM | Existing root disk |
@@ -108,6 +108,54 @@ A statically created PV has its own reclaim policy. The StorageClass reclaim pol
 - Filesystem: mounts a filesystem directory inside the container (all exercises use this).
 - Block: exposes a raw block device to the container for compatible storage; not needed in this beginner lab.
 
+### 2.5 StorageClass selection: omitted versus explicitly empty
+
+These are not equivalent:
+
+| Claim field | Meaning |
+|---|---|
+| storageClassName: local-training (example) | Request the exact named class |
+| storageClassName: "" | Explicitly request storage with no class (do not default it) |
+| storageClassName omitted | May receive the cluster's default StorageClass, including retroactive default assignment where applicable |
+
+Inspect the existing cluster before creating claims:
+
+~~~bash
+kubectl get storageclass
+kubectl get pvc -A
+kubectl get pv -o wide
+~~~
+
+A plain kubeadm cluster may have no default StorageClass. Do not make a training class the cluster default, because that changes behavior for other workloads. Explicit class names are used throughout these exercises. An unclassed static PV can match a claim with an explicit empty string when capacity, access mode, volume mode and other requirements agree.
+
+### How binding and mounting happen
+
+~~~text
+Static local:
+administrator creates directory and PV
+      |
+PVC requests class + capacity + access mode
+      |
+WaitForFirstConsumer -> scheduler selects compatible node/PV
+      |
+PV and PVC bind -> kubelet mounts existing node directory
+
+Dynamic EBS:
+PVC requests class using CSI provisioner
+      |
+scheduler identifies eligible zone when WaitForFirstConsumer
+      |
+CSI provisioner requests cloud volume and creates PV
+      |
+CSI attach to eligible EC2 node -> node driver mounts volume in Pod
+~~~
+
+Observe resource transitions independently. Bound means the claim has a PV; it does not mean that a Pod has successfully mounted it. A Pod may be Pending because of scheduling or ContainerCreating because of attach/mount issues even after binding.
+
+A local directory PV's capacity field is a Kubernetes matching declaration, not a filesystem partition or hard consumption limit. Writing 1 GiB to a PV declared 100Mi may still consume node disk if the filesystem has space; do not test that on these 15 GiB workers. Use only tiny files. A provisioned cloud disk has an actual storage device capacity. The underlying filesystem and backend ultimately determine usable space.
+
+Access modes also do not enforce application-level authorization or replace filesystem permissions. ReadWriteOnce means mounting read-write on one node and can allow multiple Pods on that node; ReadWriteOncePod is a CSI-specific mode limiting the volume to a single Pod where supported. ReadWriteMany generally enables mounting by multiple nodes using a capable backend. Never assume that multiple writers can safely update the same database files without a database-supported architecture.
+
 ## 3. Prepare the Kubernetes environment
 
 On the master:
@@ -119,8 +167,8 @@ kubectl get storageclass
 kubectl get pv
 kubectl get pvc -A
 kubectl create namespace lab-storage
-mkdir -p ~/cka-labs/lab10
-cd ~/cka-labs/lab10
+mkdir -p ~/cka-labs/lab17
+cd ~/cka-labs/lab17
 ```
 
 - Verify all nodes are Ready.
@@ -200,8 +248,8 @@ Open an SSH session to worker1:
 
 ```bash
 hostname
-sudo mkdir -p /mnt/lab10-hostpath
-sudo ls -ld /mnt/lab10-hostpath
+sudo mkdir -p /mnt/lab17-hostpath
+sudo ls -ld /mnt/lab17-hostpath
 ```
 
 This creates a dedicated directory on the worker's existing root disk. Do not mount the host root, /etc, or a system directory into a lab Pod.
@@ -235,7 +283,7 @@ spec:
   volumes:
   - name: host-data
     hostPath:
-      path: /mnt/lab10-hostpath
+      path: /mnt/lab17-hostpath
       type: Directory
 ```
 
@@ -249,7 +297,7 @@ kubectl exec -n lab-storage hostpath-demo -- sh -c 'echo "hostPath data" > /data
 On worker1, not the master:
 
 ```bash
-sudo cat /mnt/lab10-hostpath/host.txt
+sudo cat /mnt/lab17-hostpath/host.txt
 ```
 
 Expected: hostPath data. The container wrote a file on the worker's host filesystem.
@@ -271,9 +319,9 @@ The content survives because the Pod uses the same worker and directory. hostPat
 On worker1 ONLY:
 
 ```bash
-sudo mkdir -p /mnt/lab10-local
-sudo ls -ld /mnt/lab10-local
-df -h /mnt/lab10-local
+sudo mkdir -p /mnt/lab17-local
+sudo ls -ld /mnt/lab17-local
+df -h /mnt/lab17-local
 ```
 
 The directory exists on the 15 GiB root filesystem. We will advertise 1 GiB as the PV capacity, and request 512 MiB in the PVC. For a plain directory, these Kubernetes values are matching metadata; **they do not partition the disk or impose a 1 GiB filesystem quota**. Keep files small.
@@ -323,7 +371,7 @@ spec:
   persistentVolumeReclaimPolicy: Retain
   storageClassName: lab-local
   local:
-    path: /mnt/lab10-local
+    path: /mnt/lab17-local
   nodeAffinity:
     required:
       nodeSelectorTerms:
@@ -438,7 +486,7 @@ kubectl exec -n lab-storage local-app -- cat /data/orders.txt
 On worker1:
 
 ```bash
-sudo cat /mnt/lab10-local/orders.txt
+sudo cat /mnt/lab17-local/orders.txt
 ```
 
 The output matches. The PVC connects the application's /data directory to the local storage.
@@ -491,7 +539,7 @@ kubectl get pv lab-local-pv
 The static PV should transition to Released (allow time for controller reconciliation). Its previous claim reference remains, so it is not automatically Available to a new claim. On worker1:
 
 ```bash
-sudo cat /mnt/lab10-local/orders.txt
+sudo cat /mnt/lab17-local/orders.txt
 ```
 
 The underlying text file survives. In a real environment, an administrator must check ownership, preserve needed data, sanitize storage as appropriate and explicitly reclaim it before offering it to a new application.
@@ -540,15 +588,15 @@ Before creating anything, obtain instructor approval for the extra AWS resource.
 1. Open **AWS Console > EC2 > Instances**, in us-east-1.
 2. Select worker1 and worker2. Note each VPC ID, subnet and Availability Zone and their cluster security group.
 3. Go to **EC2 > Security Groups > Create security group**.
-4. Name it lab10-efs-sg, select the same VPC, and add an inbound rule:
+4. Name it lab17-efs-sg, select the same VPC, and add an inbound rule:
    - Type: NFS
    - Protocol/port: TCP 2049
    - Source: the dedicated cluster security group ID (not 0.0.0.0/0).
 5. Ensure the workers' SG permits outbound TCP 2049 to the mount-target SG; their usual allow-all outbound rule already permits it. Security groups are stateful. Check NACLs/routing if connection fails.
 6. Open **Amazon EFS > File systems > Create file system > Customize** (console labels may vary).
-7. Name it lab10-efs-<your-participant-name>, replace the placeholder. Choose the existing cluster VPC. Use Regional storage with mount targets in each Availability Zone used by the two workers. If both are in one AZ, one mount target in a subnet in that AZ is enough.
+7. Name it lab17-efs-<your-participant-name>, replace the placeholder. Choose the existing cluster VPC. Use Regional storage with mount targets in each Availability Zone used by the two workers. If both are in one AZ, one mount target in a subnet in that AZ is enough.
 8. Keep encryption at rest enabled, choose General Purpose performance, select Bursting throughput if available, and avoid provisioned throughput or unnecessary backup/lifecycle options for this short temporary exercise as permitted by your organization's policy. AWS pricing depends on storage and throughput; consult the AWS pricing page before creating.
-9. In Network access, attach lab10-efs-sg to the mount targets. Remove any unintended/default SG if the console selected one.
+9. In Network access, attach lab17-efs-sg to the mount targets. Remove any unintended/default SG if the console selected one.
 10. Check the file-system policy screen. Do not choose a policy that requires TLS or IAM authentication for this isolated plain NFS demonstration. If an organizational policy mandates either, stop instead of bypassing it.
 11. Create the file system. Wait until it and the required mount targets show Available; wait about 90 seconds for DNS propagation.
 12. Open the new file system and choose Attach. Copy its file-system DNS name. Example only: fs-0123456789abcdef0.efs.us-east-1.amazonaws.com. Do not use this fictional ID.
@@ -571,9 +619,9 @@ To verify the backend separately from Kubernetes, on each worker replace the fic
 
 ```bash
 getent hosts fs-0123456789abcdef0.efs.us-east-1.amazonaws.com
-sudo mkdir -p /mnt/lab10-efs-check
-sudo mount -t nfs -o nfsvers=4.1,hard,timeo=600,retrans=2,noresvport fs-0123456789abcdef0.efs.us-east-1.amazonaws.com:/ /mnt/lab10-efs-check
-findmnt /mnt/lab10-efs-check
+sudo mkdir -p /mnt/lab17-efs-check
+sudo mount -t nfs -o nfsvers=4.1,hard,timeo=600,retrans=2,noresvport fs-0123456789abcdef0.efs.us-east-1.amazonaws.com:/ /mnt/lab17-efs-check
+findmnt /mnt/lab17-efs-check
 ```
 
 - getent verifies the host can resolve the EFS endpoint.
@@ -584,20 +632,20 @@ findmnt /mnt/lab10-efs-check
 On worker1 only, after successful mount:
 
 ```bash
-sudo sh -c 'echo "Created from worker1" > /mnt/lab10-efs-check/host-check.txt'
+sudo sh -c 'echo "Created from worker1" > /mnt/lab17-efs-check/host-check.txt'
 ```
 
 On worker2, after successful mount:
 
 ```bash
-sudo cat /mnt/lab10-efs-check/host-check.txt
+sudo cat /mnt/lab17-efs-check/host-check.txt
 ```
 
 Expected: Created from worker1. Both EC2 VMs see the same storage. Unmount the manual test mount on both workers before continuing; Kubernetes will manage its own mounts:
 
 ```bash
-sudo umount /mnt/lab10-efs-check
-sudo rmdir /mnt/lab10-efs-check
+sudo umount /mnt/lab17-efs-check
+sudo rmdir /mnt/lab17-efs-check
 ```
 
 ## 16. Create an EFS-backed static StorageClass, PV and PVC
@@ -767,9 +815,9 @@ Retain means deleting the PVC/PV does not remove the EFS file system or its data
 In AWS Console:
 
 1. Verify no Kubernetes Pods or manual mounts are still using the dedicated lab file system.
-2. Open EFS > File systems. Check the exact file system ID and its lab10 tag/name.
+2. Open EFS > File systems. Check the exact file system ID and its lab17 tag/name.
 3. Delete only that file system and confirm its ID as required. Wait for removal of its mount targets and file system. This permanently destroys its files.
-4. Delete the dedicated lab10-efs-sg after its mount-target interfaces are removed (not the cluster security group).
+4. Delete the dedicated lab17-efs-sg after its mount-target interfaces are removed (not the cluster security group).
 5. Check for any backup that may have been created under your account's backup policy; coordinate cleanup with the instructor.
 
 AWS resources persist independently of Kubernetes; removing only the namespace does not remove an EFS file system.
@@ -816,7 +864,7 @@ For this isolated training environment we will use an EC2 instance profile on th
 1. Verify the actual node names, AWS account and region (us-east-1) and that each worker can reach AWS metadata.
 2. In IAM > Roles, create a role with trusted entity AWS service > EC2.
 3. Attach the AWS managed policy named **AmazonEBSCSIDriverPolicyV2**. The V2 policy restricts volume/snapshot management to resources bearing the CSI-managed tags. It is not a full account/participant boundary by itself; the administrator should apply training-specific regional, resource/account restrictions and permissions boundaries as needed. Do not grant AdministratorAccess.
-4. Name the role uniquely, for example lab10-ebs-controller-sahil-demo (use your own participant identifier). The console creates a matching instance profile for an EC2 role.
+4. Name the role uniquely, for example lab17-ebs-controller-sahil-demo (use your own participant identifier). The console creates a matching instance profile for an EC2 role.
 5. EC2 > Instances > select the master only > Actions > Security > Modify IAM role. Associate the approved instance profile.
 6. If a role is already attached, do not overwrite it; ask the administrator to approve a compatible role/policy and preserve its previous configuration. The controller needs AWS API permissions; the node plugin only needs instance metadata for its placement/attachment information for this basic example.
 7. Verify IMDSv2 is enabled (HTTP tokens required) and keep the metadata response hop limit at 1 wherever configured. Our dedicated CSI Pods will use host networking for metadata access, instead of exposing the EC2 role to arbitrary ordinary Pods. Host-networked workloads can still access host metadata; restrict who can create them. Do not copy access keys into Secret manifests.
@@ -863,14 +911,14 @@ sudo apt install -y git
 Label the two workers (use their actual Kubernetes Node names, not necessarily their host label values):
 
 ```bash
-kubectl label node worker1 lab10-ebs-worker=true
-kubectl label node worker2 lab10-ebs-worker=true
+kubectl label node worker1 lab17-ebs-worker=true
+kubectl label node worker2 lab17-ebs-worker=true
 ```
 
 Create a separate directory and kustomization file:
 
 ```bash
-cd ~/cka-labs/lab10
+cd ~/cka-labs/lab17
 mkdir -p ebs-driver
 vi ebs-driver/kustomization.yaml
 ```
@@ -927,7 +975,7 @@ patches:
           hostNetwork: true
           dnsPolicy: ClusterFirstWithHostNet
           nodeSelector:
-            lab10-ebs-worker: "true"
+            lab17-ebs-worker: "true"
 ```
 
 Explanation:
@@ -968,7 +1016,7 @@ Expect a controller Pod on master and a node Pod on each worker. The CSINode out
 
 ## 22. Create a dynamic gp3 StorageClass
 
-Back in ~/cka-labs/lab10, create ebs-sc.yaml:
+Back in ~/cka-labs/lab17, create ebs-sc.yaml:
 
 ```yaml
 apiVersion: storage.k8s.io/v1
@@ -1040,7 +1088,7 @@ metadata:
   namespace: lab-storage
 spec:
   nodeSelector:
-    lab10-ebs-worker: "true"
+    lab17-ebs-worker: "true"
   containers:
   - name: app
     image: busybox:1.37
@@ -1146,8 +1194,8 @@ Only if this lab installed the driver and no other workload uses it, remove the 
 kubectl get pv
 kubectl get pvc -A
 kubectl delete -f ebs-driver-rendered.yaml
-kubectl label node worker1 lab10-ebs-worker-
-kubectl label node worker2 lab10-ebs-worker-
+kubectl label node worker1 lab17-ebs-worker-
+kubectl label node worker2 lab17-ebs-worker-
 ```
 
 Do not uninstall if any other PV relies on the driver. The removal above must not be used on a previously installed driver. Also have the administrator restore any prior master IAM role configuration, disassociate/delete the dedicated temporary role and instance profile if no longer needed, and verify no unused lab-created EBS volumes or snapshots remain. If deleting a leftover volume manually, confirm its exact recorded ID and that it is detached; never delete the EC2 root disks.
@@ -1204,13 +1252,55 @@ For node-specific EBS errors, select the CSI node Pod running on the affected wo
 
 Do not reveal AWS credentials or other sensitive content in diagnostic output shared publicly.
 
+### 26.2 Diagnostic flow: distinguish provisioning, scheduling and mounting
+
+~~~text
+PVC Pending?
+   | yes
+   +--> WaitForFirstConsumer and no Pod? expected waiting
+   +--> check class, capacity, mode, provisioner events
+   +--> check node affinity / AZ if a consumer exists
+   |
+   no: PVC Bound
+   +--> Pod Pending? examine scheduler events and node eligibility
+   +--> Pod ContainerCreating? examine attach/mount events
+   +--> Pod Running? verify mount path and file permissions
+                         |
+                         +--> read/write tiny sentinel only
+~~~
+
+A reclaim policy of Retain does not cause a new claim automatically to adopt old storage. The previous claim reference and underlying data need administrator review. Do not remove finalizers merely because a claim or PV is Terminating; protection and CSI finalizers prevent deleting objects or storage while still in use. Identify the referencing Pod and availability of storage-controller operations first. Confirm cloud volumes by their actual PV volume handle and region before deleting any cloud resources.
+
+For a bound existing local claim, investigate without changing the workload:
+
+~~~bash
+kubectl get pvc -n lab-storage -o wide
+kubectl get pv -o wide
+kubectl get pods -n lab-storage -o wide
+kubectl get events -n lab-storage --sort-by=.metadata.creationTimestamp
+~~~
+
+Replace NAME in kubectl describe pvc NAME -n lab-storage or kubectl describe pv NAME with the actual object. Check storageClassName, requested/advertised capacity, access modes, volumeMode, bound claim identity and affinity. For a Pod's node, use df -h and findmnt on that node to inspect the filesystem, not to format it.
+
+### Choosing local, EFS or EBS
+
+| Workload need | First option to evaluate | Trade-off |
+|---|---|---|
+| CKA exercise on existing node disk | local PV | No extra AWS resource; cannot move access to another node |
+| Shared file uploads across workers | EFS | Network filesystem, NFS reachability/security and AWS cost |
+| A single disk-backed application | EBS CSI volume | AWS permissions, AZ constraints, attachment and cost |
+| Temporary scratch data | emptyDir | Lost when Pod removed |
+| Durable production backup | separately managed backup policy | Persistence alone is not backup |
+
+EFS via the static NFS volume path uses the node NFS client; no EFS CSI add-on is required for the simple exercise. It is intentionally a private NFS training demonstration; production environments should evaluate authenticated/encrypted mount mechanisms and appropriate access controls. Do not expose TCP 2049 publicly. The optional AWS EBS controller is deliberately instructor-administered; do not grant additional permissions, attach disks or provision anything without authorization.
+
 ## 27. Independent CKA-style exercises
 
 These are original practice scenarios, not actual examination questions. Use lab-storage and tiny text data. Clean up one scenario before starting another.
 
 ### Exercise 1 - Static provisioning from scratch
 
-Create a dedicated directory /mnt/lab10-practice on worker2, and:
+Create a dedicated directory /mnt/lab17-practice on worker2, and:
 
 1. Create a StorageClass named practice-local with kubernetes.io/no-provisioner and WaitForFirstConsumer.
 2. Create a local PV named practice-pv with 1Gi capacity, RWO and Retain, with node affinity for worker2.
@@ -1325,10 +1415,10 @@ kubectl get namespaces
 On worker1, after no Pod/PV uses the paths, clean the exact demonstration files and empty directories:
 
 ```bash
-sudo rm -f /mnt/lab10-hostpath/host.txt
-sudo rmdir /mnt/lab10-hostpath
-sudo rm -f /mnt/lab10-local/orders.txt
-sudo rmdir /mnt/lab10-local
+sudo rm -f /mnt/lab17-hostpath/host.txt
+sudo rmdir /mnt/lab17-hostpath
+sudo rm -f /mnt/lab17-local/orders.txt
+sudo rmdir /mnt/lab17-local
 ```
 
 If rmdir reports a directory is not empty, inspect it and remove only the files created intentionally in this lab. Do not use recursive deletion on arbitrary host paths. Also remove the practice directory on worker2 only after verifying its contents and usage.
