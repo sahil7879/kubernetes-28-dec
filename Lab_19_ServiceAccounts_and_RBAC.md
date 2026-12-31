@@ -158,8 +158,8 @@ kubectl auth can-i create roles.rbac.authorization.k8s.io -n default
 kubectl auth can-i create clusterroles.rbac.authorization.k8s.io
 kubectl create namespace lab-rbac-dev
 kubectl create namespace lab-rbac-test
-mkdir -p ~/cka-labs/lab12
-cd ~/cka-labs/lab12
+mkdir -p ~/cka-labs/lab19
+cd ~/cka-labs/lab19
 ```
 
 Use the names above for the rest of the lab.
@@ -495,7 +495,7 @@ Create lab-cluster-reader.yaml:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: lab12-cluster-reader
+  name: lab19-cluster-reader
 rules:
 - apiGroups: [""]
   resources: ["pods"]
@@ -507,8 +507,8 @@ rules:
 
 ```bash
 kubectl apply -f lab-cluster-reader.yaml
-kubectl get clusterrole lab12-cluster-reader
-kubectl describe clusterrole lab12-cluster-reader
+kubectl get clusterrole lab19-cluster-reader
+kubectl describe clusterrole lab19-cluster-reader
 kubectl auth can-i list nodes --as=system:serviceaccount:lab-rbac-dev:app-reader
 kubectl auth can-i list pods -n lab-rbac-test --as=system:serviceaccount:lab-rbac-dev:app-reader
 ```
@@ -522,7 +522,7 @@ Do not use cluster-admin, edit, or wildcard rules for this exercise.
 Equivalent imperative example for a separate single-rule ClusterRole (not required in this exercise):
 
 ```bash
-kubectl create clusterrole lab12-node-reader-example --verb=get,list --resource=nodes --dry-run=client -o yaml
+kubectl create clusterrole lab19-node-reader-example --verb=get,list --resource=nodes --dry-run=client -o yaml
 ```
 
 This outputs a YAML template without creating the resource.
@@ -546,7 +546,7 @@ subjects:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: lab12-cluster-reader
+  name: lab19-cluster-reader
 ```
 
 ```bash
@@ -574,7 +574,7 @@ The subject exists in dev, but the RoleBinding is created in test. This is how a
 Equivalent imperative command (alternative only):
 
 ```bash
-kubectl create rolebinding bind-test-reader -n lab-rbac-test --clusterrole=lab12-cluster-reader --serviceaccount=lab-rbac-dev:app-reader
+kubectl create rolebinding bind-test-reader -n lab-rbac-test --clusterrole=lab19-cluster-reader --serviceaccount=lab-rbac-dev:app-reader
 ```
 
 Test actual authorization:
@@ -595,7 +595,7 @@ Create lab-cluster-binding.yaml:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: lab12-bind-global-reader
+  name: lab19-bind-global-reader
 subjects:
 - kind: ServiceAccount
   name: app-reader
@@ -603,12 +603,12 @@ subjects:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: lab12-cluster-reader
+  name: lab19-cluster-reader
 ```
 
 ```bash
 kubectl apply -f lab-cluster-binding.yaml
-kubectl describe clusterrolebinding lab12-bind-global-reader
+kubectl describe clusterrolebinding lab19-bind-global-reader
 kubectl auth can-i list pods --all-namespaces --as=system:serviceaccount:lab-rbac-dev:app-reader
 kubectl auth can-i list nodes --as=system:serviceaccount:lab-rbac-dev:app-reader
 kubectl auth can-i delete nodes --as=system:serviceaccount:lab-rbac-dev:app-reader
@@ -622,7 +622,7 @@ A ClusterRoleBinding is cluster-scoped, so there is no metadata.namespace. The s
 Equivalent imperative command (alternative only):
 
 ```bash
-kubectl create clusterrolebinding lab12-bind-global-reader --clusterrole=lab12-cluster-reader --serviceaccount=lab-rbac-dev:app-reader
+kubectl create clusterrolebinding lab19-bind-global-reader --clusterrole=lab19-cluster-reader --serviceaccount=lab-rbac-dev:app-reader
 ```
 
 On the dedicated three-node lab cluster, verify the node list:
@@ -666,7 +666,7 @@ The same projected token is now allowed to list nodes because the ClusterRoleBin
 Delete the temporary global binding promptly:
 
 ```bash
-kubectl delete clusterrolebinding lab12-bind-global-reader
+kubectl delete clusterrolebinding lab19-bind-global-reader
 kubectl auth can-i list nodes --as=system:serviceaccount:lab-rbac-dev:app-reader
 kubectl auth can-i list pods --all-namespaces --as=system:serviceaccount:lab-rbac-dev:app-reader
 kubectl auth can-i list pods -n lab-rbac-test --as=system:serviceaccount:lab-rbac-dev:app-reader
@@ -678,7 +678,7 @@ Expected: no, no, yes. The test grant still exists because it uses its own RoleB
 kubectl delete rolebinding bind-test-reader -n lab-rbac-test
 kubectl auth can-i list pods -n lab-rbac-test --as=system:serviceaccount:lab-rbac-dev:app-reader
 kubectl auth can-i list pods -n lab-rbac-dev --as=system:serviceaccount:lab-rbac-dev:app-reader
-kubectl delete clusterrole lab12-cluster-reader
+kubectl delete clusterrole lab19-cluster-reader
 ```
 
 Expected: no for test, yes for dev. The ordinary dev binding is still effective.
@@ -817,6 +817,26 @@ kubectl delete -f single-config-role.yaml
 kubectl delete configmap public-settings other-settings -n lab-rbac-dev
 ```
 
+### 20.1 Name-restricted permissions and list/watch semantics
+
+The resourceNames field is useful for granting access to a known named ConfigMap. It does not provide general row-level filtering of list results. If a role uses resourceNames for list or watch, the client must use a metadata.name field selector matching an authorized name. create and deletecollection cannot be restricted by resourceNames because the name may not be known when authorization is evaluated. Prefer granting only get for a named configuration object if list/watch are not required.
+
+~~~text
+get configmap/my-config  --> request identifies a single named resource
+list configmaps          --> collection request, not automatically filtered
+list with matching name  --> potentially allowed if rule also grants list
+~~~
+
+Check the actual role and use name-aware authorization checks with an authorized administrator. Replace CONFIG_NAME with the exact permitted name and OTHER_NAME with an unrelated test name from this exercise.
+
+~~~bash
+kubectl auth can-i get configmap/CONFIG_NAME -n lab-rbac-dev --as=system:serviceaccount:lab-rbac-dev:app-reader
+kubectl auth can-i get configmap/OTHER_NAME -n lab-rbac-dev --as=system:serviceaccount:lab-rbac-dev:app-reader
+kubectl auth can-i list configmaps -n lab-rbac-dev --as=system:serviceaccount:lab-rbac-dev:app-reader
+~~~
+
+For a rule granting only get on one name, expect yes, no, no assuming no other grant applies. Run this while the preceding named ConfigMap binding exists. Do not print Secret values to demonstrate access. The API is authorized by request, not by what happens to be displayed in kubectl's output columns.
+
 ## 21. Avoid mounting credentials when they are not needed
 
 Not every Pod needs to call the Kubernetes API. A simple web server usually does not need a ServiceAccount token. Explicitly turn off automatic credential mounting for such workloads.
@@ -913,7 +933,7 @@ metadata:
   namespace: lab-rbac-dev
 subjects:
 - kind: Group
-  name: lab12-fictional-observers
+  name: lab19-fictional-observers
   apiGroup: rbac.authorization.k8s.io
 roleRef:
   kind: Role
@@ -925,14 +945,14 @@ Save this as hypothetical-group.yaml if doing the exercise:
 
 ```bash
 kubectl apply -f hypothetical-group.yaml
-kubectl auth can-i list pods -n lab-rbac-dev --as=lab12-fictional-user
-kubectl auth can-i list pods -n lab-rbac-dev --as=lab12-fictional-user --as-group=lab12-fictional-observers
+kubectl auth can-i list pods -n lab-rbac-dev --as=lab19-fictional-user
+kubectl auth can-i list pods -n lab-rbac-dev --as=lab19-fictional-user --as-group=lab19-fictional-observers
 kubectl delete -f hypothetical-group.yaml
 ```
 
 Expected no without the group, yes with the group. The API server permits impersonation only for an authorized administrator; a regular user cannot claim group membership simply by passing --as-group. This is a simulation, not user provisioning.
 
-A user subject would instead have kind: User, name: lab12-fictional-user and apiGroup: rbac.authorization.k8s.io. Users and groups do not have namespaces; the RoleBinding still limits actions to its namespace.
+A user subject would instead have kind: User, name: lab19-fictional-user and apiGroup: rbac.authorization.k8s.io. Users and groups do not have namespaces; the RoleBinding still limits actions to its namespace.
 
 ## 24. Revoke the original RoleBinding
 
@@ -1025,9 +1045,37 @@ kubectl api-resources
 
 --list shows permissions visible to the authorization review for the chosen namespace. Warnings may indicate the list is incomplete under some authorization configurations. Verify individual actions with can-i; do not assume the list includes every conditional decision.
 
+### 25.3 Trace API authorization before changing a role
+
+~~~text
+client -> authenticate identity -> authorize request
+                                  |
+                                  +-- verb, API group, resource/subresource
+                                  +-- namespace (or cluster scope)
+                                  +-- optional resource name
+                                  +-- applicable RoleBinding / ClusterRoleBinding
+                                  |
+                                  v
+                          admitted request or denied
+~~~
+
+Use exact API resource names and group information:
+
+~~~bash
+kubectl api-resources --api-group=apps
+kubectl api-resources --namespaced=false
+kubectl auth can-i get pods --subresource=log -n lab-rbac-dev --as=system:serviceaccount:lab-rbac-dev:app-reader
+kubectl auth can-i create pods --subresource=exec -n lab-rbac-dev --as=system:serviceaccount:lab-rbac-dev:app-reader
+kubectl auth can-i list deployments.apps -n lab-rbac-dev --as=system:serviceaccount:lab-rbac-dev:app-reader
+~~~
+
+Results depend on the current exercise stage. Reading Pods does not inherently permit reading logs or opening a remote exec session; pods/log and pods/exec are separately authorized subresources. Exec commonly uses the create verb on the subresource; avoid granting this power as a workaround for log access. In production, impersonation and binding/role escalation permissions require careful administrative control. A user cannot simply grant themselves more rights by creating a RoleBinding unless authorized to bind that role. The principle is to grant only required verbs on required resources in the smallest necessary scope.
+
+For a service identity, validate the actual projected token request when permitted, not only impersonation, because group membership, audience and authentication behavior matter. Never print or paste the token. If auth can-i reports yes but a write is rejected, examine the actual response: admission may reject an authorized request (for example Pod Security Admission, next lab).
+
 ## 26. Independent CKA-style exercises
 
-Original practice questions, not actual exam questions. Use the dedicated lab namespaces. Use unique names beginning with lab12-practice for new cluster-scoped objects. Delete all practice bindings and roles after completion.
+Original practice questions, not actual exam questions. Use the dedicated lab namespaces. Use unique names beginning with lab19-practice for new cluster-scoped objects. Delete all practice bindings and roles after completion.
 
 ### Exercise 1 - Create a ServiceAccount
 
@@ -1049,13 +1097,13 @@ Use can-i and demonstrate an actual authorized list. Do not attempt destructive 
 
 ### Exercise 3 - Reuse a ClusterRole
 
-Create a ClusterRole named lab12-practice-deployment-reader allowing list/get on deployments in the apps group. Bind it to practice-monitor using a RoleBinding in lab-rbac-test only.
+Create a ClusterRole named lab19-practice-deployment-reader allowing list/get on deployments in the apps group. Bind it to practice-monitor using a RoleBinding in lab-rbac-test only.
 
 Verify it can list deployments in test but not in dev unless another role already grants it. Verify the RoleBinding does not grant list across all namespaces.
 
 ### Exercise 4 - Cluster-scoped resource access
 
-Only with instructor approval in the isolated cluster, create a ClusterRole named lab12-practice-node-reader with get/list on nodes. Bind it using a ClusterRoleBinding named lab12-practice-node-binding to practice-monitor. Verify can-i list nodes, and verify the account cannot delete nodes or read Secrets. Remove the ClusterRoleBinding immediately, then the ClusterRole.
+Only with instructor approval in the isolated cluster, create a ClusterRole named lab19-practice-node-reader with get/list on nodes. Bind it using a ClusterRoleBinding named lab19-practice-node-binding to practice-monitor. Verify can-i list nodes, and verify the account cannot delete nodes or read Secrets. Remove the ClusterRoleBinding immediately, then the ClusterRole.
 
 ### Exercise 5 - Debug a binding
 
@@ -1086,8 +1134,8 @@ Generate starter manifests without creating the objects:
 ```bash
 kubectl create role quick-reader -n lab-rbac-dev --verb=get,list --resource=pods --dry-run=client -o yaml > quick-role.yaml
 kubectl create rolebinding quick-binding -n lab-rbac-dev --role=quick-reader --serviceaccount=lab-rbac-dev:app-reader --dry-run=client -o yaml > quick-binding.yaml
-kubectl create clusterrole lab12-quick-node-reader --verb=get,list --resource=nodes --dry-run=client -o yaml > quick-clusterrole.yaml
-kubectl create clusterrolebinding lab12-quick-node-binding --clusterrole=lab12-quick-node-reader --serviceaccount=lab-rbac-dev:app-reader --dry-run=client -o yaml > quick-clusterbinding.yaml
+kubectl create clusterrole lab19-quick-node-reader --verb=get,list --resource=nodes --dry-run=client -o yaml > quick-clusterrole.yaml
+kubectl create clusterrolebinding lab19-quick-node-binding --clusterrole=lab19-quick-node-reader --serviceaccount=lab-rbac-dev:app-reader --dry-run=client -o yaml > quick-clusterbinding.yaml
 ```
 
 Inspect generated YAML. These are examples only; do not apply the cluster-wide binding unless the instructor approves. Use explain to identify available fields:
@@ -1123,13 +1171,13 @@ Ensure temporary cluster-wide bindings are removed **before** deleting the Servi
 On master:
 
 ```bash
-kubectl delete clusterrolebinding lab12-bind-global-reader --ignore-not-found
-kubectl delete clusterrole lab12-cluster-reader --ignore-not-found
-kubectl get clusterrolebindings | grep lab12
-kubectl get clusterroles | grep lab12
+kubectl delete clusterrolebinding lab19-bind-global-reader --ignore-not-found
+kubectl delete clusterrole lab19-cluster-reader --ignore-not-found
+kubectl get clusterrolebindings | grep lab19
+kubectl get clusterroles | grep lab19
 ```
 
-If practice tasks were performed, identify exact lab12-practice binding/role names and delete those specific bindings first, then their roles. A grep with no matches and exit code 1 is normal when there are no remaining matching objects. Do not delete unrelated or system RBAC resources.
+If practice tasks were performed, identify exact lab19-practice binding/role names and delete those specific bindings first, then their roles. A grep with no matches and exit code 1 is normal when there are no remaining matching objects. Do not delete unrelated or system RBAC resources.
 
 Check lab namespaces:
 

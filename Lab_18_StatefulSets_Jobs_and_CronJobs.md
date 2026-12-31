@@ -2,7 +2,7 @@
 
 **Level:** Beginner to intermediate (CKA)  
 **Environment:** Kubernetes v1.35 kubeadm, Ubuntu 24.04, containerd, Calico on AWS EC2  
-**Prerequisites:** Pods, Deployments, Services (including headless Services), ConfigMaps, Secrets, StorageClasses, PVs and PVCs (Labs 04-10)  
+**Prerequisites:** Pods, Deployments, Services (including headless Services), ConfigMaps, Secrets, StorageClasses, PVs and PVCs (Labs 04–17)  
 **Objective:** Understand when to use each workload controller, stable Pod identity and storage, one-time tasks, scheduled tasks, retries, concurrency, rollout strategies and troubleshooting.
 
 | Node | EC2 instance | RAM | Root disk |
@@ -48,8 +48,8 @@ kubectl get nodes -L kubernetes.io/hostname
 kubectl get storageclass
 kubectl get pv
 kubectl create namespace lab-workloads
-mkdir -p ~/cka-labs/lab11
-cd ~/cka-labs/lab11
+mkdir -p ~/cka-labs/lab18
+cd ~/cka-labs/lab18
 ```
 
 Check the actual hostname labels. This guide assumes worker1 and worker2. Replace them in manifests if your cluster uses different values. Check the current node readiness and free worker disk/memory. Use a clean lab namespace; do not delete unrelated training resources.
@@ -100,8 +100,8 @@ Our exercise simulates an application by serving one tiny text file per replica 
 hostname
 df -h /
 free -h
-sudo mkdir -p /mnt/lab11-ledger
-sudo ls -ld /mnt/lab11-ledger
+sudo mkdir -p /mnt/lab18-ledger
+sudo ls -ld /mnt/lab18-ledger
 ```
 
 ### 4.2 On worker2 (separate SSH session)
@@ -110,8 +110,8 @@ sudo ls -ld /mnt/lab11-ledger
 hostname
 df -h /
 free -h
-sudo mkdir -p /mnt/lab11-ledger
-sudo ls -ld /mnt/lab11-ledger
+sudo mkdir -p /mnt/lab18-ledger
+sudo ls -ld /mnt/lab18-ledger
 ```
 
 These are independent directories on two different EC2 root disks. The identical path does not mean shared storage. No disk formatting or partitioning is required. Each PV will advertise 256Mi; this metadata does not impose a real directory quota. Store only tiny text files.
@@ -122,7 +122,7 @@ These are independent directories on two different EC2 root disks. The identical
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
-  name: lab11-local
+  name: lab18-local
 provisioner: kubernetes.io/no-provisioner
 volumeBindingMode: WaitForFirstConsumer
 reclaimPolicy: Retain
@@ -130,17 +130,17 @@ reclaimPolicy: Retain
 apiVersion: v1
 kind: PersistentVolume
 metadata:
-  name: lab11-pv-worker1
+  name: lab18-pv-worker1
 spec:
   capacity:
     storage: 256Mi
   accessModes:
   - ReadWriteOnce
   volumeMode: Filesystem
-  storageClassName: lab11-local
+  storageClassName: lab18-local
   persistentVolumeReclaimPolicy: Retain
   local:
-    path: /mnt/lab11-ledger
+    path: /mnt/lab18-ledger
   nodeAffinity:
     required:
       nodeSelectorTerms:
@@ -153,17 +153,17 @@ spec:
 apiVersion: v1
 kind: PersistentVolume
 metadata:
-  name: lab11-pv-worker2
+  name: lab18-pv-worker2
 spec:
   capacity:
     storage: 256Mi
   accessModes:
   - ReadWriteOnce
   volumeMode: Filesystem
-  storageClassName: lab11-local
+  storageClassName: lab18-local
   persistentVolumeReclaimPolicy: Retain
   local:
-    path: /mnt/lab11-ledger
+    path: /mnt/lab18-ledger
   nodeAffinity:
     required:
       nodeSelectorTerms:
@@ -176,8 +176,8 @@ spec:
 
 ```bash
 kubectl apply -f ledger-storage.yaml
-kubectl get sc lab11-local
-kubectl get pv lab11-pv-worker1 lab11-pv-worker2
+kubectl get sc lab18-local
+kubectl get pv lab18-pv-worker1 lab18-pv-worker2
 ```
 
 Expected: both PVs are Available. Because these are static local PVs, we create the actual PVs before the StatefulSet. The StatefulSet will generate PVCs; Kubernetes will bind them to the available PVs using storage class, capacity, mode and topology.
@@ -279,7 +279,7 @@ spec:
     spec:
       accessModes:
       - ReadWriteOnce
-      storageClassName: lab11-local
+      storageClassName: lab18-local
       resources:
         requests:
           storage: 128Mi
@@ -291,7 +291,7 @@ kubectl rollout status statefulset/ledger -n lab-workloads --timeout=180s
 kubectl get statefulsets -n lab-workloads
 kubectl get pods -n lab-workloads -o wide
 kubectl get pvc -n lab-workloads
-kubectl get pv lab11-pv-worker1 lab11-pv-worker2
+kubectl get pv lab18-pv-worker1 lab18-pv-worker2
 ```
 
 Expected (illustrative; actual IPs and worker assignment can differ):
@@ -517,6 +517,35 @@ kubectl rollout status statefulset/ledger -n lab-workloads --timeout=180s
 
 These imperative updates affect the live object, not the original local YAML. Reapplying the original manifest can change these settings back; keep manifests synchronized when developing real workloads.
 
+### 10.4 Diagnostic scenario: a new StatefulSet revision never becomes Ready
+
+A StatefulSet with OrderedReady behavior may stop a rollout when a replacement Pod fails readiness. Later ordinals are handled according to the update strategy; unlike a stateless Deployment, blindly deleting all members may harm data safety.
+
+~~~text
+ledger-1 gets new template -> fails Ready -> rollout waits
+ledger-0 remains old template
+       |
+restore previous template
+       |
+inspect failed ordinal; if needed recreate ONLY failed Pod
+       |
+stable PVC remains attached to identity
+~~~
+
+Read revision and per-Pod status:
+
+~~~bash
+kubectl get sts ledger -n lab-workloads -o yaml
+kubectl get pods -n lab-workloads -o wide
+kubectl rollout history sts/ledger -n lab-workloads
+kubectl get controllerrevision -n lab-workloads
+kubectl get pvc -n lab-workloads
+~~~
+
+If a rollout is stalled, inspect the failed Pod's events and logs and compare the desired template with known-good revision. Restore a verified previous template (for example rollout undo with a checked revision where applicable). A known StatefulSet rolling-update issue can require deleting the already-created bad Pod after restoring the good template, so the controller recreates it correctly. Never delete the PVC to fix an application image or readiness error. This is a diagnostic scenario, not an instruction to break the training ledger deliberately; run only while it exists.
+
+StatefulSet stable identity is not database replication. A two-replica ledger with two distinct files does not replicate transactions. Production stateful systems must implement their own replication, quorum, backup and recovery.
+
 ## 11. StatefulSet deletion and PVC retention
 
 Scale down to zero first for orderly termination:
@@ -531,7 +560,7 @@ Wait until both Pods are gone (repeat get pods). Then:
 ```bash
 kubectl delete statefulset ledger -n lab-workloads
 kubectl get pvc -n lab-workloads
-kubectl get pv lab11-pv-worker1 lab11-pv-worker2
+kubectl get pv lab18-pv-worker1 lab18-pv-worker2
 kubectl delete service ledger -n lab-workloads
 ```
 
@@ -546,17 +575,17 @@ Cleanup for this lab:
 ```bash
 kubectl delete pvc data-ledger-0 -n lab-workloads --ignore-not-found
 kubectl delete pvc data-ledger-1 -n lab-workloads --ignore-not-found
-kubectl get pv lab11-pv-worker1 lab11-pv-worker2
-kubectl delete pv lab11-pv-worker1 lab11-pv-worker2
-kubectl delete sc lab11-local
+kubectl get pv lab18-pv-worker1 lab18-pv-worker2
+kubectl delete pv lab18-pv-worker1 lab18-pv-worker2
+kubectl delete sc lab18-local
 ```
 
 The Retain PVs keep local files until manually removed. On worker1 and worker2 after confirming the dedicated lab path is not mounted/used, run:
 
 ```bash
-sudo ls -la /mnt/lab11-ledger
-sudo rm -f /mnt/lab11-ledger/index.html
-sudo rmdir /mnt/lab11-ledger
+sudo ls -la /mnt/lab18-ledger
+sudo rm -f /mnt/lab18-ledger/index.html
+sudo rmdir /mnt/lab18-ledger
 ```
 
 If rmdir fails because it contains additional files, inspect and remove only files created for this lab. Leave other paths untouched. Now proceed to Jobs.
@@ -1221,6 +1250,27 @@ Replace:  A [------X]
 
 Replace is risky for tasks that must complete all writes or transactions. Allow can exhaust resources if long-running Jobs accumulate. Forbid is a reasonable default for simple maintenance tasks that must not overlap, but confirm the application's reliability requirements.
 
+### Scheduling reliability and idempotency
+
+CronJob schedules are interpreted by the controller. Set spec.timeZone explicitly when business time matters, such as Asia/Kolkata for a local report or Etc/UTC for a cross-region operational task. Change the timezone or schedule only after confirming its intended local time. startingDeadlineSeconds bounds how late a missed schedule can start; activeDeadlineSeconds on the created Job bounds its run duration. They are different.
+
+~~~text
+scheduled 02:00 ---- controller resumes 02:02 ---- 02:10
+                       |                            |
+starting deadline 300s -> eligible               too late
+Job runtime deadline starts with Job execution
+~~~
+
+Controller processing is approximate. Job applications should tolerate retries, repeated execution and missed schedules. For example, an import Job should use a unique source transaction ID and upsert or validate already processed data rather than double-counting every retry. ConcurrencyPolicy Forbid applies to Jobs from that particular CronJob, not every Job in the namespace. Suspend prevents new scheduled Jobs; running Jobs are not automatically stopped. When unsuspending, missed schedules can become eligible subject to deadlines, so test this cautiously.
+
+~~~bash
+kubectl explain cronjob.spec.timeZone
+kubectl explain cronjob.spec.startingDeadlineSeconds
+kubectl explain cronjob.spec.concurrencyPolicy
+kubectl explain job.spec.activeDeadlineSeconds
+kubectl explain job.spec.backoffLimit
+~~~
+
 ## Part D - CKA troubleshooting and independent exercises
 
 ## 24. Common errors
@@ -1345,7 +1395,7 @@ kubectl delete namespace lab-workloads
 kubectl get namespaces
 ```
 
-PVs and StorageClasses are cluster-scoped. Ensure the lab11 PVs/classes and any practice PVs/classes have been removed separately after their claims were safely cleaned up. Check both worker directories and remove only the files you created. No new EFS, EBS volumes or AWS add-ons are required by this lab.
+PVs and StorageClasses are cluster-scoped. Ensure the lab18 PVs/classes and any practice PVs/classes have been removed separately after their claims were safely cleaned up. Check both worker directories and remove only the files you created. No new EFS, EBS volumes or AWS add-ons are required by this lab.
 
 ## 28. Learning outcomes
 
