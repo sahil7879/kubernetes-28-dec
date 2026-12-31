@@ -25,7 +25,7 @@ In this lab, we will install Prometheus and Grafana using Helm in our existing k
 | Control plane | AWS EC2 t3.medium, 4 GiB RAM, 30 GB disk |
 | Worker nodes | 2 × t3.micro, 1 GiB RAM and 15 GB disk each |
 | Region | us-east-1 |
-| Installation | Helm, introduced in the ingress lab |
+| Installation | Helm, introduced in Lab 14 |
 
 Execute the Linux commands on the control-plane VM unless stated otherwise. Run the SSH tunnel command on your local computer.
 
@@ -89,7 +89,7 @@ df -h /
 - kubectl version: displays client and server versions.
 - kubectl get nodes: verify all three nodes are Ready.
 - kubectl get pods -A: inspect existing workloads in every namespace.
-- helm version: confirm Helm installed in the previous lab is available.
+- helm version: confirm Helm installed in Lab 14 is available.
 - free -h: check memory on the control-plane VM.
 - df -h /: check free root disk space on that VM.
 
@@ -113,8 +113,8 @@ Ensure unused lab applications have been cleaned up and the nodes have enough ro
 Create a dedicated working directory and namespace:
 
 ```bash
-mkdir -p ~/lab14-monitoring
-cd ~/lab14-monitoring
+mkdir -p ~/cka-labs/lab22-monitoring
+cd ~/cka-labs/lab22-monitoring
 kubectl create namespace lab-monitoring
 ```
 
@@ -540,6 +540,41 @@ Prometheus's own HTTP request throughput in requests per second, not your applic
 
 **Tip:** if a query returns no data, wait for two or more scrape intervals, inspect /targets, and first try the bare metric name without filters. A range query requires sufficient samples. No data is not the same as zero.
 
+### PromQL interpretation: counters, gauges, histograms and missing data
+
+Prometheus time series are labelled numeric observations. Before graphing a series, determine its metric type and unit. A counter generally increases (and may reset on restart), while a gauge measures a value that can move both directions. A classic histogram contains cumulative observation buckets, a count and a sum.
+
+| Observation | Metric type | Common query |
+|---|---|---|
+| Total requests served | Counter | rate(metric_total[5m]) for per-second average |
+| Requests in last 5 minutes | Counter | increase(metric_total[5m]) |
+| Pending orders | Gauge | demo_orders_pending |
+| Memory used | Gauge | value itself or aggregation |
+| Request durations | Histogram | histogram_quantile with rate of buckets |
+
+rate is intended for counters and adjusts for resets; it is not appropriate for the demo pending-orders gauge. A 5-minute window is generally helpful but needs sufficient samples. Increase may return a non-integer due to extrapolation.
+
+Illustration only (these HTTP latency metrics do not exist unless the application exposes them):
+
+~~~promql
+sum(rate(http_requests_total[5m]))
+histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))
+~~~
+
+The first expression represents requests per second summed over series. The second estimates the 95th percentile from classic histogram buckets; le is the bucket upper-bound label and must be retained while aggregating. It is not valid to average individual p95 values, and a gauge alone cannot provide actual request latency. In production instrument the application first, verify metric names and unit (seconds in this example) and select labels such as route or service carefully to avoid high cardinality.
+
+### Missing series is not zero
+
+~~~promql
+up == 0
+count(up)
+absent(up)
+~~~
+
+up equals 1 when the last target scrape succeeded, and 0 when it failed. up == 0 returns the failing target series (possibly an empty vector if all healthy or none exist). count(up) gives the number of observed target series when present. absent(up) returns a value of 1 when no matching up series exist, not when a present target has up=0.
+
+To diagnose a missing application series, inspect Prometheus Status > Targets, then query up with the target's actual job label and query the raw metric name before aggregating. A Grafana panel showing No data, a value of 0, or a target down are distinct observations. Do not apply or 0 patterns blindly because they can conceal missing observations. Compare time range, scrape interval, label names and actual metric presence. Kubernetes Metrics Server from Lab 09 supplies the resource metrics API, not the same telemetry history as Prometheus.
+
 ## 10. Exercise 8 — Connect Grafana with Prometheus
 
 1. Open Grafana at http://localhost:3000 and sign in.
@@ -882,6 +917,29 @@ This selects the demo Deployment when some desired replicas are not available. I
 
 In this lab we evaluate the condition manually in Prometheus; no Alertmanager or external notification service is installed, and no notifications are sent. A separate alerting lab can extend this.
 
+### Incident interpretation workflow
+
+~~~text
+Grafana shows an issue or no data
+     |
+     v
+Prometheus target status / raw metric
+     |
+     +-- target down? -> endpoint, DNS, port, scrape settings
+     +-- target healthy but metric absent? -> exporter/instrumentation
+     +-- metric present? -> query labels, aggregation, time window
+     |
+     v
+kubectl verify actual Pod status, readiness, events, logs
+     |
+     v
+resolve root cause and observe recovery in the dashboard
+~~~
+
+During the readiness failure exercise compare Deployment desired versus available replicas and the application's scrape target. kube-state-metrics describes Kubernetes object state; Node Exporter describes node OS metrics; kubelet/cAdvisor describes container resource usage when scraped. A healthy scrape does not mean an application's business operation succeeded. Use monitoring plus Kubernetes evidence to make an incident decision.
+
+**CKA mini-practice:** Find a Pod with readiness failure; compare kubectl get/describe/logs with the Prometheus available-replica metric; explain whether a failed scrape or a failed readiness probe is responsible. Restore the intended resources and confirm recovery. CKA emphasizes ability to inspect resource status and diagnose failures; Prometheus and Grafana are useful extensions, not assumed preinstalled exam services.
+
 ## 14. Troubleshooting
 
 | Symptom | Likely reason | What to check |
@@ -989,7 +1047,7 @@ This removes our demonstration workloads and monitoring releases. Helm removes r
 Clean up local rendered manifests containing generated Secrets:
 
 ```bash
-cd ~/lab14-monitoring
+cd ~/cka-labs/lab22-monitoring
 rm -f grafana-rendered.yaml prometheus-rendered.yaml
 ```
 
