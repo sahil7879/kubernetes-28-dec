@@ -3,7 +3,7 @@
 **Level:** Beginner to intermediate (CKA)  
 **Environment:** Kubernetes v1.35, Ubuntu 24.04, containerd and Calico, on AWS EC2  
 **Nodes:** One control plane (t3.medium), two workers (t3.micro)  
-**Prerequisites:** Pods, ReplicaSets, Deployments and basic Services (Labs 04-08)  
+**Prerequisites:** Pods, ReplicaSets and Deployments (Labs 04-07); resource management (Lab 09)  
 **Objective:** Separate application configuration and sensitive credentials from container images, consume them inside containers and troubleshoot configuration-related problems.
 
 This lab uses only small BusyBox containers. No AWS load balancer, database, Ingress, persistent storage, Helm or additional software is required. We will use temporary, read-only configuration mounts; PVs and PVCs are a separate topic. All credentials in the lab are fictional.
@@ -61,8 +61,8 @@ A Secret provides a separate mechanism for managing confidential data, but it is
 kubectl get nodes
 kubectl create namespace lab-config
 kubectl get namespace lab-config
-mkdir -p ~/cka-labs/lab09
-cd ~/cka-labs/lab09
+mkdir -p ~/cka-labs/lab10
+cd ~/cka-labs/lab10
 ```
 
 **Explanation:**
@@ -819,6 +819,139 @@ In a real rotation, coordinate credential changes with the external service (for
 
 A subPath mount attaches a particular file rather than the whole projected directory. It is useful when you want to avoid hiding an existing directory, but projected ConfigMap and Secret updates do not automatically reach subPath-mounted files.
 
+### 15.2 Hands-on comparison: directory mount versus subPath
+
+Imagine nginx expects one configuration file at an existing path and the remaining files must stay untouched. A directory mount replaces the visible contents of that directory; a subPath mount exposes just one file. This makes subPath convenient for legacy applications but changes the refresh behavior.
+
+~~~text
+ConfigMap: refresh-config (message.txt = version-one)
+     |                                   |
+     v                                   v
+/config/message.txt                 /tmp/message.txt
+whole directory                     single file (subPath)
+     |                                   |
+eventually updated                   remains old until Pod replacement
+~~~
+
+Create a fresh ConfigMap and two tiny Pods (use the same ConfigMap in both).
+
+~~~bash
+kubectl create configmap refresh-config -n lab-config --from-literal=message.txt=version-one
+~~~
+
+Save as refresh-mounts.yaml:
+
+~~~yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: refresh-directory
+  namespace: lab-config
+spec:
+  containers:
+    - name: reader
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      resources:
+        requests:
+          cpu: 5m
+          memory: 8Mi
+        limits:
+          cpu: 50m
+          memory: 16Mi
+      volumeMounts:
+        - name: settings
+          mountPath: /config
+          readOnly: true
+  volumes:
+    - name: settings
+      configMap:
+        name: refresh-config
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: refresh-single
+  namespace: lab-config
+spec:
+  containers:
+    - name: reader
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      resources:
+        requests:
+          cpu: 5m
+          memory: 8Mi
+        limits:
+          cpu: 50m
+          memory: 16Mi
+      volumeMounts:
+        - name: settings
+          mountPath: /tmp/message.txt
+          subPath: message.txt
+          readOnly: true
+  volumes:
+    - name: settings
+      configMap:
+        name: refresh-config
+~~~
+
+~~~bash
+kubectl apply -f refresh-mounts.yaml
+kubectl wait --for=condition=Ready pod/refresh-directory pod/refresh-single -n lab-config --timeout=120s
+kubectl exec -n lab-config refresh-directory -- cat /config/message.txt
+kubectl exec -n lab-config refresh-single -- cat /tmp/message.txt
+kubectl edit configmap refresh-config -n lab-config
+~~~
+
+In the editor change message.txt to version-two and save. Repeat both cat commands after waiting up to a few minutes for kubelet projection. The directory mount eventually returns version-two; subPath remains version-one. The file update does not itself tell an application to reload.
+
+~~~bash
+kubectl delete pod refresh-single -n lab-config
+kubectl apply -f refresh-mounts.yaml
+kubectl wait --for=condition=Ready pod/refresh-single -n lab-config --timeout=120s
+kubectl exec -n lab-config refresh-single -- cat /tmp/message.txt
+kubectl delete -f refresh-mounts.yaml
+kubectl delete configmap refresh-config -n lab-config
+~~~
+
+The recreated Pod sees version-two. This is why immutable named configurations with a controlled rollout are useful even when live reload is available.
+
+### 15.3 Optional versus required configuration
+
+A missing ConfigMap normally blocks container creation. For genuinely optional settings, a reference can specify optional: true; the application must then implement a safe default. Never make a required password optional simply to make a Pod start.
+
+~~~yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: optional-config
+  namespace: lab-config
+spec:
+  containers:
+    - name: reader
+      image: busybox:1.37
+      command: ["sh", "-c", "echo LOG_LEVEL=${LOG_LEVEL:-info}; sleep 3600"]
+      env:
+        - name: LOG_LEVEL
+          valueFrom:
+            configMapKeyRef:
+              name: optional-settings
+              key: LOG_LEVEL
+              optional: true
+~~~
+
+Save as optional-config.yaml. Do not create optional-settings yet.
+
+~~~bash
+kubectl apply -f optional-config.yaml
+kubectl wait --for=condition=Ready pod/optional-config -n lab-config --timeout=120s
+kubectl logs optional-config -n lab-config
+kubectl delete -f optional-config.yaml
+~~~
+
+Expected: LOG_LEVEL=info, supplied by the shell default, not by Kubernetes. Removing optional: true makes the reference required, and the missing object produces a configuration error.
+
 ## 16. Optional exercise: Immutable ConfigMaps and Secrets
 
 An immutable ConfigMap or Secret cannot have its data changed after immutability is enabled. This helps prevent accidental edits of stable, versioned configuration.
@@ -1092,7 +1225,7 @@ kubectl get namespaces
 
 This deletes the lab's namespaced resources, including the dummy Secrets. Do not delete default, kube-system or any other training namespace.
 
-The manifests on the master remain in ~/cka-labs/lab09. Keep them for practice if desired, but remember that deleting a Secret in Kubernetes does not remove local manifests, history, backups or other copies of credentials.
+The manifests on the master remain in ~/cka-labs/lab10. Keep them for practice if desired, but remember that deleting a Secret in Kubernetes does not remove local manifests, history, backups or other copies of credentials.
 
 ## 23. Learning outcomes
 
