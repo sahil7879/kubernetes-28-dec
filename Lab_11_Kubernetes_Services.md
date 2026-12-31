@@ -6,7 +6,7 @@
 **Prerequisites:** Labs 04–07 — cluster setup, architecture, Pods, ReplicaSets and Deployments  
 **Objective:** Understand stable application access, Service selectors, ports, EndpointSlices, service discovery, internal/external access, and all principal Service types.
 
-This lab covers Services only. Ingress will have its own next lab. No additional cluster add-ons or cloud load-balancer controllers are installed. We use a single small Nginx Deployment (normally two replicas) and one lightweight BusyBox test Pod throughout, so the two t3.micro workers are not unnecessarily loaded.
+This lab covers Services only. Ingress will have its own later lab (Lab 15). No additional cluster add-ons or cloud load-balancer controllers are installed. We use a single small Nginx Deployment (normally two replicas) and one lightweight BusyBox test Pod throughout, so the two t3.micro workers are not unnecessarily loaded.
 
 The micro workers have less than kubeadm's recommended 2 GB RAM per node. If your existing cluster runs successfully, proceed; if nodes are NotReady, report MemoryPressure or fail to schedule, use one replica or ask the instructor to increase worker capacity. Do not remove the control-plane taint or ignore node resource failures just to complete a lab.
 
@@ -77,8 +77,8 @@ kubectl get nodes -o wide
 kubectl get pods -n kube-system -o wide
 kubectl get svc -A
 kubectl create namespace services-lab
-mkdir -p ~/cka-lab08
-cd ~/cka-lab08
+mkdir -p ~/cka-lab11
+cd ~/cka-lab11
 ```
 
 Verify three nodes are Ready. Check CoreDNS, kube-proxy and Calico system Pods. If a previous lab's demo namespace still exists, clean up only your own previous training workloads before continuing.
@@ -841,6 +841,88 @@ If local port 8080 is occupied by Docker or another process, choose another loca
 
 kubectl port-forward selects a backing Pod and forwards via the API transport; it is not a test of normal ClusterIP load balancing across all replicas. Press Ctrl+C to stop the forwarding session. It is not intended as production exposure.
 
+### 17.1 Named targetPort: decouple the Service from a container port number
+
+A real application may move from port 8080 to 9090 between releases. Instead of changing every Service, name the application port http in the Pod template and reference that name from the Service. The name must match a container port; merely declaring a port does not make an application listen on it.
+
+~~~text
+Client ---> named-web:8080 ---> targetPort: http
+                                 |
+                          container port named http
+                          actual nginx listener: 80
+~~~
+
+Create named-port.yaml as a separate single-Pod demonstration:
+
+~~~yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: named-web
+  namespace: services-lab
+  labels:
+    app: named-web
+spec:
+  containers:
+    - name: nginx
+      image: nginx:stable-alpine
+      ports:
+        - name: http
+          containerPort: 80
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: named-web
+  namespace: services-lab
+spec:
+  selector:
+    app: named-web
+  ports:
+    - name: web
+      port: 8080
+      targetPort: http
+~~~
+
+~~~bash
+kubectl apply -f named-port.yaml
+kubectl wait --for=condition=Ready pod/named-web -n services-lab --timeout=120s
+kubectl get endpointslices -n services-lab -l kubernetes.io/service-name=named-web -o yaml
+kubectl port-forward -n services-lab svc/named-web 18080:8080
+~~~
+
+In a second SSH session on the control plane run curl http://127.0.0.1:18080. Expected: nginx HTML. Stop port-forward with Ctrl+C. Port 8080 belongs to the Service, not the nginx listener. EndpointSlice resolves the named target to port 80. Port-forward verifies backend reachability, not the normal Service data path.
+
+~~~bash
+kubectl delete -f named-port.yaml
+~~~
+
+### 17.2 Traffic locality: internal versus external
+
+internalTrafficPolicy controls traffic originating inside the cluster; externalTrafficPolicy handles externally arriving Service traffic (NodePort/LoadBalancer). Local policies prefer no remote endpoint at all: if the source/receiving node has no eligible local endpoint, traffic can fail even when remote replicas are Running. Cluster is the default for both.
+
+| Policy | Why choose it? | Trade-off |
+|---|---|---|
+| Cluster | General availability across nodes | May cross nodes |
+| Internal Local | Node-local cache or agent | No local endpoint means no internal Service forwarding on that node |
+| External Local | Preserve client source IP where supported; avoid extra node hop | Only nodes with eligible local endpoints can serve external traffic |
+
+Observe the configured values without changing the shared cluster:
+
+~~~bash
+kubectl get svc web-cluster -n services-lab -o yaml
+kubectl get svc web-nodeport -n services-lab -o yaml
+kubectl get pods -n services-lab -o wide
+~~~
+
+If the NodePort exercise has already been cleaned up, NotFound is expected for web-nodeport. Compare the node locations with the locality policy. Do not change the cluster-wide kube-proxy mode to demonstrate this behavior.
+
 ## 18. Service comparison at a glance
 
 | Feature | ClusterIP | NodePort | LoadBalancer | ExternalName | Headless |
@@ -852,7 +934,7 @@ kubectl port-forward selects a backing Pod and forwards via the API transport; i
 | External load balancer | No | No | Requires compatible integration | No | No |
 | Works on our plain kubeadm VMs | Yes | Yes, subject to network rules | Internal Service works; external typically pending | Yes, DNS dependent | Yes |
 
-Typical design: a frontend and backend communicate through internal Services; approved external access can use NodePort or an integrated external load balancer where appropriate. More advanced web request routing is reserved for the next lab.
+Typical design: a frontend and backend communicate through internal Services; approved external access can use NodePort or an integrated external load balancer where appropriate. More advanced web request routing is reserved for Lab 15.
 
 ## 19. Troubleshooting scenarios
 
@@ -938,7 +1020,7 @@ kubectl get pods -n kube-system
 
 Only delete the dedicated services-lab namespace if it belongs to you and contains no unrelated resources. This removes the demo Deployment, Pods, Services and associated EndpointSlices, including any optional objects left in that namespace. If an actual cloud load balancer was created under instructor guidance, ensure its external resources are deleted as well.
 
-Keep ~/cka-lab08 YAML files for review. Retain your three-node cluster for the next lab.
+Keep ~/cka-lab11 YAML files for review. Retain your three-node cluster for the next lab.
 
 ## 23. Knowledge check
 
@@ -974,6 +1056,6 @@ Official Kubernetes v1.35 and AWS documentation:
 - https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html
 - https://docs.aws.amazon.com/eks/latest/best-practices/load-balancing.html
 
-**Next lab:** Ingress, covered separately.
+**Next lab:** CoreDNS and Kubernetes DNS (Lab 12).
 
 
